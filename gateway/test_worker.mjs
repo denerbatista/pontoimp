@@ -9,12 +9,13 @@ const check = (nome, cond) => { console.log((cond?'✓ ':'✗ ')+nome); if(!cond
 /* KV de mentira, só um Map com a API que o Worker usa. */
 function kvFalso(){
   const m = new Map();
+  const conta = { list:0, get:0, put:0, delete:0 };
   return {
-    _m: m,
-    async get(k, tipo){ const v = m.get(k); return v==null ? null : (tipo==='json' ? JSON.parse(v) : v); },
-    async put(k, v){ m.set(k, v); },
-    async delete(k){ m.delete(k); },
-    async list({ prefix }){ return { keys:[...m.keys()].filter(k=>k.startsWith(prefix)).map(name=>({name})), list_complete:true }; },
+    _m: m, _conta: conta,
+    async get(k, tipo){ conta.get++; const v = m.get(k); return v==null ? null : (tipo==='json' ? JSON.parse(v) : v); },
+    async put(k, v){ conta.put++; m.set(k, v); },
+    async delete(k){ conta.delete++; m.delete(k); },
+    async list({ prefix }){ conta.list++; return { keys:[...m.keys()].filter(k=>k.startsWith(prefix)).map(name=>({name})), list_complete:true }; },
   };
 }
 
@@ -117,7 +118,30 @@ const post = (rota, corpo) => new Request('https://push.local'+rota, {
   const espera3 = [];
   await worker.scheduled({}, env, { waitUntil: p => espera3.push(p) });
   await Promise.all(espera3);
-  check('410 apaga a inscrição do KV', env.PUSH._m.size === 0);
+  check('410 apaga a inscrição do KV', ![...env.PUSH._m.keys()].some(k => k.startsWith('sub:')));
+  check('410 tira a inscrição do índice', (await env.PUSH.get('idx:subs','json') || []).length === 0);
+
+  // ---- orçamento do KV grátis: 1.000 list por dia. Um dia inteiro de cron tem que caber.
+  {
+    const env2 = await ambiente();
+    const r = await worker.fetch(post('/push/agenda', { inscricao: await inscricaoFalsa('https://fcm.googleapis.com/fcm/send/dia'), agenda: [] }), env2);
+    check('agenda aceita antes do dia simulado', r.status === 200);
+    const inicio = Date.UTC(2026, 11, 12, 0, 0, 0);
+    for(let i = 0; i < 1440; i++){
+      const espera = [];
+      await worker.scheduled({ scheduledTime: inicio + i*60000 }, env2, { waitUntil: p => espera.push(p) });
+      await Promise.all(espera);
+    }
+    const c = env2.PUSH._conta;
+    console.log('  dia simulado:', JSON.stringify(c));
+    check('um dia de cron faz no máximo 24 list', c.list <= 24);
+    check('um dia de cron fica abaixo de 1.000 gravações', c.put < 1000);
+    check('índice tem a inscrição do dia', (await env2.PUSH.get('idx:subs','json')).length === 1);
+
+    const insc2 = await inscricaoFalsa('https://fcm.googleapis.com/fcm/send/dia');
+    await worker.fetch(post('/push/cancelar', { endpoint: insc2.endpoint }), env2);
+    check('cancelar tira do índice', (await env2.PUSH.get('idx:subs','json')).length === 0);
+  }
 
   console.log(falhas ? `\n${falhas} FALHAS` : '\ntudo certo ✔');
   process.exit(falhas ? 1 : 0);
