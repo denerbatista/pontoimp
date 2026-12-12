@@ -7,6 +7,32 @@ const JANELA_MS = 5*60*1000;      // atraso máximo tolerado antes de desistir d
 const VALIDADE_MS = 3*24*3600*1000; // inscrição sem notícias por 3 dias é descartada
 const MAX_AGENDA = 60;
 
+/* Lista das inscrições numa chave só. O cron lê esta chave em vez de chamar
+   list() a cada minuto: o plano grátis do KV só dá 1.000 list por dia e um
+   cron de 1 minuto gasta 1.440. O list() fica só para refazer o índice uma
+   vez por hora (24 por dia), caso uma escrita concorrente tenha perdido algo. */
+const CHAVE_INDICE = 'idx:subs';
+
+async function lerIndice(env){
+  const v = await env.PUSH.get(CHAVE_INDICE, 'json');
+  return Array.isArray(v) ? v : null;
+}
+
+async function refazerIndice(env){
+  const ids = [];
+  let cursor;
+  do {
+    const pagina = await env.PUSH.list({ prefix:'sub:', cursor });
+    cursor = pagina.list_complete ? null : pagina.cursor;
+    for(const ch of pagina.keys) ids.push(ch.name);
+  } while(cursor);
+  return ids;
+}
+
+async function gravarIndice(env, ids){
+  await env.PUSH.put(CHAVE_INDICE, JSON.stringify([...new Set(ids)]));
+}
+
 /* Só entregamos em serviços de push conhecidos. Sem isto o Worker viraria
    um proxy aberto: qualquer um postaria um endpoint e nós faríamos o fetch. */
 const HOSTS_PUSH = [
@@ -77,13 +103,18 @@ export default {
         enviados: (antigo && antigo.enviados) || {},
         atualizadoEm: Date.now(),
       }));
+      const indice = await lerIndice(env);
+      if(indice && !indice.includes(id)) await gravarIndice(env, [...indice, id]);
       return json({ ok:true, agendados: agenda.length }, env);
     }
 
     if(url.pathname === '/push/cancelar' && req.method === 'POST'){
       let b; try { b = await req.json(); } catch(e){ return json({ erro:'json inválido' }, env, 400); }
       if(!b || typeof b.endpoint !== 'string') return json({ erro:'endpoint faltando' }, env, 400);
-      await env.PUSH.delete(await idDe(b.endpoint));
+      const id = await idDe(b.endpoint);
+      await env.PUSH.delete(id);
+      const indice = await lerIndice(env);
+      if(indice && indice.includes(id)) await gravarIndice(env, indice.filter(x => x !== id));
       return json({ ok:true }, env);
     }
 
@@ -104,35 +135,43 @@ export default {
     ctx.waitUntil((async () => {
       const cfg = configVapid(env);
       const agora = Date.now();
-      let cursor;
-      do {
-        const pagina = await env.PUSH.list({ prefix:'sub:', cursor });
-        cursor = pagina.list_complete ? null : pagina.cursor;
+      const quando = new Date((evento && evento.scheduledTime) || agora);
 
-        for(const ch of pagina.keys){
-          const reg = await env.PUSH.get(ch.name, 'json');
-          if(!reg){ continue; }
-          if(agora - (reg.atualizadoEm||0) > VALIDADE_MS){ await env.PUSH.delete(ch.name); continue; }
+      // índice: lido de uma chave; refeito com list() só se faltar ou na virada da hora
+      let ids = await lerIndice(env);
+      let mudou = false;
+      if(!ids || quando.getUTCMinutes() === 0){
+        const novo = await refazerIndice(env);
+        mudou = !ids || novo.length !== ids.length || novo.some(x => !ids.includes(x));
+        ids = novo;
+      }
+      const removidos = new Set();
 
-          const vencidos = (reg.agenda||[]).filter(e =>
-            e.ts <= agora && agora - e.ts <= JANELA_MS && !reg.enviados[e.chave]);
-          if(!vencidos.length) continue;
+      for(const id of ids){
+        const reg = await env.PUSH.get(id, 'json');
+        if(!reg){ removidos.add(id); continue; }
+        if(agora - (reg.atualizadoEm||0) > VALIDADE_MS){ await env.PUSH.delete(id); removidos.add(id); continue; }
 
-          let morta = false;
-          for(const e of vencidos){
-            const r = await enviarPush(reg.inscricao,
-              { titulo:e.titulo, corpo:e.corpo, chave:e.chave, nivel:e.nivel }, cfg);
-            if(r.morta){ morta = true; break; }
-            if(r.ok) reg.enviados[e.chave] = agora;
-          }
-          if(morta){ await env.PUSH.delete(ch.name); continue; }
+        const vencidos = (reg.agenda||[]).filter(e =>
+          e.ts <= agora && agora - e.ts <= JANELA_MS && !reg.enviados[e.chave]);
+        if(!vencidos.length) continue;
 
-          // esquece o histórico de ontem pra não crescer sem fim
-          for(const k of Object.keys(reg.enviados))
-            if(agora - reg.enviados[k] > 24*3600*1000) delete reg.enviados[k];
-          await env.PUSH.put(ch.name, JSON.stringify(reg));
+        let morta = false;
+        for(const e of vencidos){
+          const r = await enviarPush(reg.inscricao,
+            { titulo:e.titulo, corpo:e.corpo, chave:e.chave, nivel:e.nivel }, cfg);
+          if(r.morta){ morta = true; break; }
+          if(r.ok) reg.enviados[e.chave] = agora;
         }
-      } while(cursor);
+        if(morta){ await env.PUSH.delete(id); removidos.add(id); continue; }
+
+        // esquece o histórico de ontem pra não crescer sem fim
+        for(const k of Object.keys(reg.enviados))
+          if(agora - reg.enviados[k] > 24*3600*1000) delete reg.enviados[k];
+        await env.PUSH.put(id, JSON.stringify(reg));
+      }
+
+      if(mudou || removidos.size) await gravarIndice(env, ids.filter(x => !removidos.has(x)));
     })());
   },
 };
